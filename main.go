@@ -1,3 +1,5 @@
+//go:generate go run github.com/josephspurrier/goversioninfo/cmd/goversioninfo@v1.4.0 -platform-specific
+
 package main
 
 import (
@@ -8,14 +10,24 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"math"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/danielpaulus/go-ios/ios"
+	"github.com/danielpaulus/go-ios/ios/installationproxy"
 	"github.com/redis/go-redis/v9"
+	"github.com/zytjx/iDeviceInfoCmds/devicecolor"
+	"github.com/zytjx/iDeviceInfoCmds/syscfgparser"
 )
+
+const deviceColorFileName = "iDeviceColor.json"
 
 type redisConfig struct {
 	Addr     string
@@ -53,17 +65,114 @@ var domainKeys = []domainKey{
 	{accessibilityDomain, "AssistiveTouchEnabledByiTunes"},
 }
 
+var keys = []string{
+	"RegulatoryModelNumber",
+	"TimeIntervalSince1970",
+	"CarrierBundleInfo",
+	//"CarrierBundleName",
+	//"ActivationInfo", //not care the info. only for activation.
+	"ActivationState",
+	//"BasebandBootloaderVersion",
+	"BasebandStatus",
+	"BasebandVersion",
+	"BasebandSerialNumber",
+	"BluetoothAddress",
+	"BuildVersion",
+	"CPUArchitecture",
+	"DeviceClass",
+	"DeviceColor",
+	"DeviceEnclosureColor",
+	"DeviceCoverGlassColor",
+	"DeviceHousingColor",
+	"DeviceBackingColor",
+	"DeviceName",
+	"DieID",
+	"FirmwareVersion",
+	"HardwareModel",
+	"HardwarePlatform",
+	"HostAttached",
+	//"IMLockdownEverRegisteredKey",
+	"MobileEquipmentIdentifier",
+	"InternationalMobileEquipmentIdentity",
+	"MLBSerialNumber",
+	"MobileSubscriberCountryCode",
+	"MobileSubscriberNetworkCode",
+	"ModelNumber",
+	//"PartitionType",
+	"PasswordProtected",
+	"ProductType",
+	"ProductVersion",
+	"ProductionSOC",
+	"ProtocolVersion",
+	"RegionInfo",
+	"SIMStatus",
+	"SIMTrayStatus",
+	"SerialNumber",
+	//"SoftwareBehavior",
+	//"SoftwareBundleVersion",
+	"TelephonyCapability",
+	"TimeIntervalSince1970",
+	"TimeZone",
+	"PhoneNumber",
+	"PhoneNumber2",
+	"TrustedHostAttached",
+	"UniqueChipID",
+	"UniqueDeviceID",
+	"MobileEquipmentInfoCSN",
+	"UseRaptorCerts",
+	"Uses24HourClock",
+	"WiFiAddress",
+	"EthernetAddress",
+	"IntegratedCircuitCardIdentity",
+	"InternationalMobileSubscriberIdentity",
+	"FirmwarePreflightInfo",
+	"AirplaneMode",
+	"MarketingName",
+}
+
 var batteryRegistryClasses = []string{"AppleSmartBattery", "IOPMPowerSource"}
 
+// jailbreakAppPaths are known installed-app paths left behind by jailbreak tweaks/tools.
+var jailbreakAppPaths = []string{
+	"/Applications/Cydia.app",
+	"/Applications/blackra1n.app",
+	"/Applications/blacksn0w.app",
+	"/Applications/greenpois0n.app",
+	"/Applications/limera1n.app",
+	"/Applications/redsn0w.app",
+	"/Applications/FakeCarrier.app",
+	"/Applications/Icy.app",
+	"/Applications/IntelliScreen.app",
+	"/Applications/MxTube.app",
+	"/Applications/RockApp.app",
+	"/Applications/SBSetttings.app",
+	"/Applications/WinterBoard.app",
+}
+
+// jailbreakBundleIDs are known bundle identifiers of jailbreak loaders/tools.
+var jailbreakBundleIDs = []string{
+	"com.electrateam.chimera",
+	"com.jakeashacks.rootlessJB3",
+}
+
+var COMPILE_VERSION = "26.12.16.0"
+
 func main() {
+	log.Printf("iDeviceInfoCmds version %s", COMPILE_VERSION)
+	configureLogging()
+
 	var redisCfg redisConfig
 	var udid string
+	var printInfo bool
+	var printBattery bool
 
 	flag.StringVar(&redisCfg.Addr, "redis", "127.0.0.1:6379", "Redis address")
 	flag.StringVar(&redisCfg.Password, "redis-password", "", "Redis password")
 	flag.IntVar(&redisCfg.DB, "redis-db", 0, "Redis database number")
 	flag.DurationVar(&redisCfg.Timeout, "timeout", 10*time.Second, "device and Redis operation timeout")
 	flag.StringVar(&udid, "udid", "", "Apple device UUID/UDID to read; empty means all connected devices")
+	flag.BoolVar(&printInfo, "pi", false, "print all {UDID}_info fields to console")
+	flag.BoolVar(&printBattery, "pb", false, "print all {UDID}_battery fields to console")
 	flag.Parse()
 
 	// if udid == "" {
@@ -74,12 +183,12 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), redisCfg.Timeout)
 	defer cancel()
 
-	if err := run(ctx, redisCfg, udid); err != nil {
+	if err := run(ctx, redisCfg, udid, printInfo, printBattery); err != nil {
 		log.Fatal(err)
 	}
 }
 
-func run(ctx context.Context, redisCfg redisConfig, udid string) error {
+func run(ctx context.Context, redisCfg redisConfig, udid string, printInfo bool, printBattery bool) error {
 	devices, err := devicesToRead(udid)
 	if err != nil {
 		return err
@@ -97,25 +206,55 @@ func run(ctx context.Context, redisCfg redisConfig, udid string) error {
 	}
 
 	device := devices[0]
+	if udid == "" {
+		udid = device.Properties.SerialNumber
+	}
+	client.HSet(ctx, "info_"+udid, "info_status", "updating")
+	client.HSet(ctx, "battery_"+udid, "info_status", "updating")
+
 	// for _, device := range devices {
 	batteryErrCh := make(chan error, 1)
 	go func(device ios.DeviceEntry) {
-		batteryErrCh <- writeDeviceBatteryInfo(ctx, client, device)
+		batteryErrCh <- writeDeviceBatteryInfo(ctx, client, device, printBattery)
 	}(device)
 
 	key, fields, err := collectDeviceInfo(device)
 	if err != nil {
 		<-batteryErrCh
+		client.HSet(ctx, "info_"+udid, "info_status", "failed")
 		return err
 	}
 
 	if err := client.HSet(ctx, key, fields).Err(); err != nil {
 		<-batteryErrCh
+		client.HSet(ctx, "info_"+udid, "info_status", "failed")
 		return fmt.Errorf("write redis key %s: %w", key, err)
 	}
-	if err := <-batteryErrCh; err != nil {
+
+	_, sysCfgFields, err := collectDeviceSysCfg(device)
+	if err != nil {
+		<-batteryErrCh
+		client.HSet(ctx, "info_"+udid, "info_status", "failed")
 		return err
 	}
+	if err := client.HSet(ctx, key, sysCfgFields).Err(); err != nil {
+		<-batteryErrCh
+		return fmt.Errorf("write redis key %s: %w", key, err)
+	}
+	for name, value := range sysCfgFields {
+		fields[name] = value
+	}
+	if printInfo {
+		printRedisFields(fields)
+	}
+
+	if err := <-batteryErrCh; err != nil {
+		client.HSet(ctx, "battery_"+udid, "info_status", "failed")
+		return err
+	}
+
+	client.HSet(ctx, "info_"+udid, "info_status", "done")
+	client.HSet(ctx, "battery_"+udid, "info_status", "done")
 
 	log.Printf("wrote %s", key)
 	// }
@@ -160,9 +299,137 @@ func collectDeviceInfo(device ios.DeviceEntry) (string, map[string]any, error) {
 	if err := appendDomainKeyFields(device, fields); err != nil {
 		return "", nil, fmt.Errorf("read device %s domain values: %w", uuid, err)
 	}
+
+	jailbroken, err := detectJailbreak(device)
+	if err != nil {
+		return "", nil, fmt.Errorf("read device %s installed apps: %w", uuid, err)
+	}
+	fields["JailBreak"] = jailbroken
+
+	if err := applyDeviceSpecColor(fields); err != nil {
+		log.Printf("device %s spec color: %v", uuid, err)
+	}
+
 	fields["updated_at"] = time.Now().UTC().Format(time.RFC3339Nano)
 
 	return redisInfoKey(uuid), fields, nil
+}
+
+// applyDeviceSpecColor sets DeviceSpecColor/DeviceSpecFrontColor/DeviceSpecBackColor
+// fields from ProductType/DeviceColor/DeviceEnclosureColor, when a rule matches.
+func applyDeviceSpecColor(fields map[string]any) error {
+	productType, _ := fields["ProductType"].(string)
+	deviceColor, _ := fields["DeviceColor"].(string)
+	deviceEnclosureColor, _ := fields["DeviceEnclosureColor"].(string)
+	if productType == "" || (deviceColor == "" && deviceEnclosureColor == "") {
+		return nil
+	}
+
+	exePath, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	if err := devicecolor.Load(filepath.Join(filepath.Dir(exePath), deviceColorFileName)); err != nil {
+		return err
+	}
+
+	rule, ok := devicecolor.Lookup(productType, deviceColor, deviceEnclosureColor)
+	if !ok {
+		return nil
+	}
+	fields["DeviceSpecColor"] = rule.DeviceSpecColor
+	fields["DeviceSpecFrontColor"] = rule.DeviceSpecFrontColor
+	fields["DeviceSpecBackColor"] = rule.DeviceSpecBackColor
+	return nil
+}
+
+// detectJailbreak reports whether the device has any known jailbreak app installed,
+// matched by app path or bundle identifier.
+func detectJailbreak(device ios.DeviceEntry) (bool, error) {
+	conn, err := installationproxy.New(device)
+	if err != nil {
+		return false, err
+	}
+	defer conn.Close()
+
+	apps, err := conn.BrowseAllApps()
+	if err != nil {
+		return false, err
+	}
+
+	for _, app := range apps {
+		if isJailbreakAppPath(app.Path()) || isJailbreakBundleID(app.CFBundleIdentifier()) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func isJailbreakAppPath(path string) bool {
+	if path == "" {
+		return false
+	}
+	for _, jbPath := range jailbreakAppPaths {
+		if path == jbPath || strings.HasSuffix(path, jbPath) {
+			return true
+		}
+	}
+	return false
+}
+
+func isJailbreakBundleID(bundleID string) bool {
+	if bundleID == "" {
+		return false
+	}
+	for _, jbID := range jailbreakBundleIDs {
+		if bundleID == jbID {
+			return true
+		}
+	}
+	return false
+}
+
+func collectDeviceSysCfg(device ios.DeviceEntry) (string, map[string]any, error) {
+	lockDownConn, err := ios.ConnectLockdownWithSession(device)
+	if err != nil {
+		return "", nil, err
+	}
+	defer lockDownConn.Close()
+
+	value, err := lockDownConn.GetValueForDomain("SysCfgData", "com.apple.mobile.internal")
+	if err != nil {
+		return "", nil, fmt.Errorf("SysCfgData.com.apple.mobile.internal: %w", err)
+	}
+	sysCfgData, err := sysCfgDataBytes(value)
+	if err != nil {
+		return "", nil, fmt.Errorf("decode device %s sys cfg data: %w", device.Properties.SerialNumber, err)
+	}
+	sysCfg, err := syscfgparser.Parse(sysCfgData)
+	if err != nil {
+		return "", nil, fmt.Errorf("parse device %s sys cfg: %w", device.Properties.SerialNumber, err)
+	}
+	fields := make(map[string]any, len(sysCfg)+1)
+	for name, value := range sysCfg {
+		fields[name] = value
+	}
+	fields["updated_at"] = time.Now().UTC().Format(time.RFC3339Nano)
+
+	return redisSysCfgKey(device.Properties.SerialNumber), fields, nil
+}
+
+func sysCfgDataBytes(value any) ([]byte, error) {
+	switch value := value.(type) {
+	case []byte:
+		return value, nil
+	case string:
+		data, err := base64.StdEncoding.DecodeString(strings.TrimSpace(value))
+		if err == nil {
+			return data, nil
+		}
+		return []byte(value), nil
+	default:
+		return nil, fmt.Errorf("unexpected SysCfgData type %T", value)
+	}
 }
 
 func appendDomainKeyFields(device ios.DeviceEntry, fields map[string]any) error {
@@ -171,6 +438,19 @@ func appendDomainKeyFields(device ios.DeviceEntry, fields map[string]any) error 
 		return err
 	}
 	defer lockDownConn.Close()
+
+	for _, key := range keys {
+		value, err := lockDownConn.GetValue(key)
+		if err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+
+		fieldValue, err := redisHashValue(value)
+		if err != nil {
+			return fmt.Errorf("field %s: %w", key, err)
+		}
+		fields[key] = fieldValue
+	}
 
 	for _, domainKey := range domainKeys {
 		value, err := lockDownConn.GetValueForDomain(domainKey.key, domainKey.domain)
@@ -187,7 +467,7 @@ func appendDomainKeyFields(device ios.DeviceEntry, fields map[string]any) error 
 	return nil
 }
 
-func writeDeviceBatteryInfo(ctx context.Context, client *redis.Client, device ios.DeviceEntry) error {
+func writeDeviceBatteryInfo(ctx context.Context, client *redis.Client, device ios.DeviceEntry, printBattery bool) error {
 	key, fields, err := collectDeviceBatteryInfo(device)
 	if err != nil {
 		return err
@@ -196,9 +476,31 @@ func writeDeviceBatteryInfo(ctx context.Context, client *redis.Client, device io
 	if err := client.HSet(ctx, key, fields).Err(); err != nil {
 		return fmt.Errorf("write redis key %s: %w", key, err)
 	}
+	if printBattery {
+		printRedisFields(fields)
+	}
 
 	log.Printf("wrote %s", key)
 	return nil
+}
+
+func printRedisFields(fields map[string]any) {
+	names := make([]string, 0, len(fields))
+	for name := range fields {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	for _, name := range names {
+		fmt.Printf("%s=%s\n", name, printValue(fields[name]))
+	}
+}
+
+func printValue(value any) string {
+	if value == nil {
+		return ""
+	}
+	return fmt.Sprint(value)
 }
 
 func collectDeviceBatteryInfo(device ios.DeviceEntry) (string, map[string]any, error) {
@@ -216,10 +518,44 @@ func collectDeviceBatteryInfo(device ios.DeviceEntry) (string, map[string]any, e
 	if err != nil {
 		return "", nil, fmt.Errorf("marshal device %s battery fields: %w", udid, err)
 	}
+	batteryLife, err := calculateBatteryLife(fields)
+	if err != nil {
+		return "", nil, fmt.Errorf("calculate device %s battery life: %w", udid, err)
+	}
+	fields["BatteryLife"] = batteryLife
 	fields["source"] = className
 	fields["updated_at"] = time.Now().UTC().Format(time.RFC3339Nano)
 
 	return redisBatteryKey(udid), fields, nil
+}
+
+func calculateBatteryLife(fields map[string]any) (int, error) {
+	nominalChargeCapacity, err := batteryCapacity(fields, "NominalChargeCapacity")
+	if err != nil {
+		return 0, err
+	}
+	designCapacity, err := batteryCapacity(fields, "DesignCapacity")
+	if err != nil {
+		return 0, err
+	}
+	if designCapacity <= 0 {
+		return 0, errors.New("DesignCapacity must be greater than zero")
+	}
+
+	return int(math.Round(nominalChargeCapacity / designCapacity * 100)), nil
+}
+
+func batteryCapacity(fields map[string]any, name string) (float64, error) {
+	value, ok := fields[name]
+	if !ok {
+		return 0, fmt.Errorf("missing %s", name)
+	}
+
+	capacity, err := strconv.ParseFloat(fmt.Sprint(value), 64)
+	if err != nil || math.IsNaN(capacity) || math.IsInf(capacity, 0) {
+		return 0, fmt.Errorf("invalid %s value %v", name, value)
+	}
+	return capacity, nil
 }
 
 func readBatteryRegistry(device ios.DeviceEntry) (map[string]any, string, error) {
@@ -278,11 +614,15 @@ func readIORegistryClass(device ios.DeviceEntry, className string) (map[string]a
 }
 
 func redisInfoKey(uuid string) string {
-	return uuid + "_info"
+	return "info_" + uuid
 }
 
 func redisBatteryKey(udid string) string {
-	return udid + "_battery"
+	return "battery_" + udid
+}
+
+func redisSysCfgKey(udid string) string {
+	return "syscfg_" + udid
 }
 
 func redisHashFields(info map[string]any) (map[string]any, error) {

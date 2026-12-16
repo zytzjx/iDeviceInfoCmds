@@ -26,6 +26,27 @@ Additional values are read by domain/key and written to the same Redis hash usin
 go run . -redis 127.0.0.1:6379
 ```
 
+## Windows build
+
+Windows executables include version information from `versioninfo.json`. If the
+version metadata changes, regenerate the Windows resource files before building:
+
+```powershell
+go generate ./...
+go build -ldflags "-s -w -X main.COMPILE_VERSION=$(Get-Date -Format 'yy.MM.dd.HHmm')" -o iDeviceInfoCmds.exe .
+```
+
+To build a Windows executable from another platform, set the Windows target first:
+
+```powershell
+go generate ./...
+$env:GOOS='windows'
+$env:GOARCH='amd64'
+go build -o iDeviceInfoCmds.exe .
+$env:GOOS=$null
+$env:GOARCH=$null
+```
+
 Read one device only:
 
 ```sh
@@ -41,6 +62,14 @@ go run . \
   -redis-db 0 \
   -timeout 10s
 ```
+
+Print Redis hash fields to console while writing:
+
+```sh
+go run . -udid YOUR_DEVICE_UDID -pi -pb
+```
+
+`-pi` prints all `{UUID}_info` fields and `-pb` prints all `{UUID}_battery` fields in `Key=value` format.
 
 For iOS 17+ devices, go-ios may require a tunnel daemon first:
 
